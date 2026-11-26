@@ -12,11 +12,11 @@
  */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) {
-    module.exports = factory(require('./engine.js'), require('./pattern.js'));
+    module.exports = factory(require('./engine.js'), require('./pattern.js'), require('./weaving.js'));
   } else {
-    root.SyncSession = factory(root.Engine, root.JacquardPattern);
+    root.SyncSession = factory(root.Engine, root.JacquardPattern, root.Weaving);
   }
-})(typeof self !== 'undefined' ? self : this, function (Engine, Pattern) {
+})(typeof self !== 'undefined' ? self : this, function (Engine, Pattern, Weaving) {
   'use strict';
 
   function uuid() {
@@ -29,12 +29,15 @@
   function SyncSession(author) {
     this.author = author;
     this.confirmed = Engine.createInitialState();
+    this.weaving = Weaving.createInitialWeaving();
+    this.weaveView = null; // 服务端算好的领织/核对视图
     this.pending = [];
     this.clientSeq = 0;
     this.ws = null;
     this.connected = false;
     this.peerCount = 0;
     this.lastError = null;
+    this.lastWeaveError = null;
     this.onChange = null; // 状态变化回调（UI 渲染用）
   }
 
@@ -118,6 +121,8 @@
   SyncSession.prototype.handleMessage = function (msg) {
     if (msg.type === 'snapshot') {
       this.confirmed = Engine.fromSnapshot(msg.snapshot);
+      if (msg.weaving) this.weaving = Weaving.fromSnapshot(msg.weaving);
+      this.weaveView = msg.weaveView || Weaving.buildView(this.weaving, this.confirmed);
       this.peerCount = msg.peerCount | 0;
       this._reconcilePending();
       this._emit();
@@ -129,12 +134,23 @@
       if (!this.confirmed.allOpIds[op.id]) {
         Engine.applyOp(this.confirmed, op);
       }
+      // 改色后织样视图由服务端 weaveUpdate 单独广播；断线漏收时在重连快照补齐
       this.peerCount = msg.peerCount != null ? msg.peerCount : this.peerCount;
       this._emit();
     } else if (msg.type === 'ack') {
       // 静默出队：紧接的广播 op 才带完整记录，统一在那时渲染，避免一帧闪烁
       var ai = this._pendingIndex(msg.opId);
       if (ai >= 0) this.pending.splice(ai, 1);
+    } else if (msg.type === 'weaveUpdate') {
+      this.weaveView = msg.weaveView;
+      if (msg.peerCount != null) this.peerCount = msg.peerCount;
+      this._emit();
+    } else if (msg.type === 'weaveAck') {
+      this.lastWeaveError = null;
+      this._emit();
+    } else if (msg.type === 'weaveError') {
+      this.lastWeaveError = msg.reason || '服务端拒绝了领织操作';
+      this._emit();
     } else if (msg.type === 'error') {
       this.lastError = msg.reason || '服务端拒绝了操作';
       if (msg.duplicate && msg.opId) {
@@ -148,6 +164,45 @@
       this.peerCount = msg.peerCount | 0;
       this._emit();
     }
+  };
+
+  /* ---------------- 逐行领织动作（服务端权威，在线可发；带 reqId 幂等） ---------------- */
+
+  SyncSession.prototype._sendWeave = function (kind, extra) {
+    if (!this.connected || !this.ws) {
+      this.lastWeaveError = '断线中不能领织，请恢复连接后再操作';
+      this._emit();
+      return null;
+    }
+    var reqId = uuid();
+    var action = Object.assign({ reqId: reqId, kind: kind, station: this.author }, extra || {});
+    this._send({ type: 'weave', action: action });
+    return action;
+  };
+
+  // 领下一张行单（手上无单且核对相符时服务端才受理）
+  SyncSession.prototype.claimTicket = function () {
+    return this._sendWeave('claim');
+  };
+
+  // 标记在手行单已开织（开织后不可退单）
+  SyncSession.prototype.startTicket = function (ticketId) {
+    return this._sendWeave('start', { ticketId: ticketId });
+  };
+
+  // 报织成：按单上的颜色逐格登记实物色
+  SyncSession.prototype.reportTicket = function (ticketId, colors) {
+    return this._sendWeave('report', { ticketId: ticketId, colors: colors });
+  };
+
+  // 退单（仅未开织可退）
+  SyncSession.prototype.returnTicket = function (ticketId) {
+    return this._sendWeave('return', { ticketId: ticketId });
+  };
+
+  // 登记拆线：拆完后实际剩下 remainingRows 行（保留这几行的实物记录）
+  SyncSession.prototype.unravel = function (remainingRows) {
+    return this._sendWeave('unravel', { remainingRows: remainingRows });
   };
 
   SyncSession.prototype._pendingIndex = function (id) {

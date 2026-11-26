@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const { WebSocketServer } = require('ws');
 const Engine = require('../shared/engine.js');
+const Weaving = require('../shared/weaving.js');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const ROOT = path.join(__dirname, '..');
@@ -29,7 +30,22 @@ const MIME = {
 };
 
 const state = Engine.createInitialState();
+const weaving = Weaving.createInitialWeaving();
 const clients = new Map(); // station -> ws
+
+// 当前织样视图（每次改色或领织动作后重算并广播，两工位看到同一份核对结果）
+function currentWeaveView() {
+  return Weaving.buildView(weaving, state);
+}
+
+function weavePayload() {
+  return {
+    snapshot: Engine.toSnapshot(state),
+    weaving: Weaving.toSnapshot(weaving),
+    weaveView: currentWeaveView(),
+    peerCount: clients.size
+  };
+}
 
 function serveFile(res, filePath) {
   fs.readFile(filePath, (err, data) => {
@@ -50,7 +66,7 @@ const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname === '/healthz') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, seq: state.seq, peers: clients.size }));
+    res.end(JSON.stringify({ ok: true, seq: state.seq, weaveSeq: weaving.seq, peers: clients.size }));
     return;
   }
   let rel = decodeURIComponent(url.pathname);
@@ -82,6 +98,10 @@ function broadcast(msg) {
 
 function send(ws, msg) {
   if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
+}
+
+function isId(s) {
+  return typeof s === 'string' && s.length > 0 && s.length <= 128;
 }
 
 wss.on('connection', (ws) => {
@@ -119,11 +139,7 @@ wss.on('connection', (ws) => {
       clearTimeout(helloTimer);
       ws.station = author;
       clients.set(author, ws);
-      send(ws, {
-        type: 'snapshot',
-        snapshot: Engine.toSnapshot(state),
-        peerCount: peerCount()
-      });
+      send(ws, { type: 'snapshot', ...weavePayload() });
       broadcast({ type: 'presence', peerCount: peerCount() });
       return;
     }
@@ -154,15 +170,48 @@ wss.on('connection', (ws) => {
       const record = Engine.applyOp(state, op); // 整笔一起生效，分配全局 seq
       send(ws, { type: 'ack', opId: record.id, seq: record.seq });
       broadcast({ type: 'op', op: record, peerCount: peerCount() });
+      // 改色/撤销/恢复都可能改变已织行的核对结果：重算并向两工位广播
+      broadcast({ type: 'weaveUpdate', weaveView: currentWeaveView(), peerCount: peerCount() });
+      return;
+    }
+
+    if (msg.type === 'weave') {
+      const action = msg.action;
+      if (!action || typeof action !== 'object') {
+        send(ws, { type: 'error', reason: '领织请求格式错误' });
+        return;
+      }
+      // 工位身份以连接为准，不信任报文里的 station
+      action.station = ws.station;
+      if (action.kind === 'claim' && !isId(action.ticketId)) {
+        // 允许客户端不预生成行单 id：服务端补一个
+        action.ticketId = 'ticket-' + Date.now().toString(36) + '-' +
+          Math.random().toString(36).slice(2, 10);
+      }
+      const check = Weaving.validateAction(weaving, state, action);
+      if (!check.ok) {
+        send(ws, {
+          type: 'weaveError',
+          reqId: action.reqId,
+          duplicate: !!check.duplicate,
+          reason: check.reason
+        });
+        return;
+      }
+      const ticket = Weaving.applyAction(weaving, state, action);
+      send(ws, {
+        type: 'weaveAck',
+        reqId: action.reqId,
+        kind: action.kind,
+        ticketId: action.ticketId,
+        ticket: ticket
+      });
+      broadcast({ type: 'weaveUpdate', weaveView: currentWeaveView(), peerCount: peerCount() });
       return;
     }
 
     if (msg.type === 'resync') {
-      send(ws, {
-        type: 'snapshot',
-        snapshot: Engine.toSnapshot(state),
-        peerCount: peerCount()
-      });
+      send(ws, { type: 'snapshot', ...weavePayload() });
       return;
     }
 
@@ -202,4 +251,15 @@ server.listen(PORT, () => {
   console.log(`提花协同演示已启动: http://localhost:${PORT}  (WebSocket 路径 /ws)`);
 });
 
-module.exports = { server, wss, state };
+module.exports = {
+  server, wss, state, weaving, currentWeaveView,
+  // 仅供测试：重置两个域的内存状态
+  resetForTests() {
+    const fresh = Engine.createInitialState();
+    Object.keys(state).forEach((k) => delete state[k]);
+    Object.assign(state, fresh);
+    const freshWeave = Weaving.createInitialWeaving();
+    Object.keys(weaving).forEach((k) => delete weaving[k]);
+    Object.assign(weaving, freshWeave);
+  }
+};

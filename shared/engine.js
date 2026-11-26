@@ -137,6 +137,13 @@
     return stack.length ? stack[stack.length - 1].color : null;
   }
 
+  // 某一格当前的有效色号：有有效改色层用最上层色号，否则回退到内置底图基础色
+  function effectiveColor(state, row, col) {
+    var top = topColor(state, row, col);
+    if (top) return top;
+    return Pattern.buildGrid()[row][col].baseColor;
+  }
+
   // 整图显示色（hex），用于渲染
   function viewGrid(state) {
     var grid = Pattern.buildGrid();
@@ -197,6 +204,7 @@
     applyOp: applyOp,
     cellStack: cellStack,
     topColor: topColor,
+    effectiveColor: effectiveColor,
     viewGrid: viewGrid,
     historyForAuthor: historyForAuthor,
     toSnapshot: toSnapshot,

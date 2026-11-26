@@ -66,12 +66,20 @@
       </div>
 
       <div class="panel-block">
+        <h3>逐行领织 <span class="hint">（A 工位执行，两工位同看核对结果）</span></h3>
+        <div id="weave-panel"></div>
+      </div>
+
+      <div class="panel-block">
         <h3>规则说明</h3>
         <ul class="rules">
           <li>整笔改色一起生效；交叠格按服务端首次收下各笔的顺序叠色。</li>
           <li>撤销只掀开自己的笔，露出下层仍有效的颜色；恢复回到原来的层位。</li>
           <li>断线可继续画/撤销/恢复，重连后按本机操作顺序补交，应答丢失可点“重发待确认”。</li>
           <li>每笔带唯一编号，服务端去重，重复提交只生效一次。</li>
+          <li>A 从第 1 行逐行领织，手上行单结清（报织成/退单）后才能领下一张；行单固化领取时的色格。</li>
+          <li>报织成按单上颜色登记实物；未开织可退单；旧单迟到/重复回报不能推进新单。</li>
+          <li>改色/撤销/恢复后用当前图核对已织色格：不符则标最早不同行并停发新单，从布尾拆线到该行；相符后从下一行接着领。</li>
         </ul>
       </div>
     </aside>
@@ -79,6 +87,7 @@
 
   <script src="/shared/pattern.js"></script>
   <script src="/shared/engine.js"></script>
+  <script src="/shared/weaving.js"></script>
   <script src="/shared/session.js"></script>
   <script src="app.js"></script>
 </body>

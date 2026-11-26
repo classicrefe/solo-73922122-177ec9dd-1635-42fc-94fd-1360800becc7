@@ -20,9 +20,11 @@
   var peerCountEl = document.getElementById('peer-count');
   var pendingCountEl = document.getElementById('pending-count');
   var resendBtn = document.getElementById('resend-btn');
+  var weavePanelEl = document.getElementById('weave-panel');
   var picker = document.getElementById('picker');
   var errorToast = document.getElementById('error-toast');
   var toastTimer = null;
+  var weaveToastTimer = null;
 
   var currentColor = JacquardPattern.PALETTE[0].id;
   var strokeCells = [];
@@ -59,6 +61,7 @@
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       session.handleMessage(msg);
       if (msg.type === 'error' && !msg.duplicate) showError(msg.reason);
+      if (msg.type === 'weaveError') showWeaveError(msg.reason);
     });
 
     ws.addEventListener('close', function (ev) {
@@ -229,6 +232,49 @@
       ctx.beginPath(); ctx.moveTo(i * s, 0); ctx.lineTo(i * s, size); ctx.stroke();
       ctx.beginPath(); ctx.moveTo(0, i * s); ctx.lineTo(size, i * s); ctx.stroke();
     }
+
+    drawWeaveMarkers(s, size);
+  }
+
+  // 织样行标记：已织实物行（左侧绿点）、最早不同行（红色整行框）、下一张行单（金色整行框）
+  function drawWeaveMarkers(s, size) {
+    if (!session || !session.weaveView) return;
+    var view = session.weaveView;
+
+    // 已织实物行：左侧绿点；不符行改红点
+    for (var r = 0; r < view.physicalRows; r++) {
+      var rec = view.physicalRecords[r];
+      ctx.beginPath();
+      ctx.fillStyle = rec.ok ? '#3f8f5d' : '#c0392b';
+      ctx.arc(s * 0.18, r * s + s / 2, Math.max(2.5, s * 0.1), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 最早不同行：红色整行框（告诉织样师从布尾拆到这一行）
+    if (view.earliestDiff !== null) {
+      var dr = view.earliestDiff;
+      ctx.strokeStyle = '#c0392b';
+      ctx.lineWidth = 3;
+      ctx.strokeRect(1.5, dr * s + 1.5, size - 3, s - 3);
+      ctx.fillStyle = '#c0392b';
+      ctx.font = 'bold ' + Math.max(10, s * 0.42) + 'px sans-serif';
+      ctx.fillText('第' + (dr + 1) + '行起不同·拆' + view.unravelRows + '行', s * 0.4, dr * s + s * 0.72);
+    }
+
+    // 在手行单：金色整行框；无单且可领时标下一行
+    var markRow = null;
+    if (view.activeTicket) {
+      markRow = view.activeTicket.row;
+    } else if (view.canClaim) {
+      markRow = view.nextRow;
+    }
+    if (markRow !== null && markRow !== view.earliestDiff) {
+      ctx.strokeStyle = '#c79a3a';
+      ctx.lineWidth = 3;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(1.5, markRow * s + 1.5, size - 3, s - 3);
+      ctx.setLineDash([]);
+    }
   }
 
   function updateCellInfo() {
@@ -317,10 +363,258 @@
     }, 4000);
   }
 
+  function showWeaveError(text) {
+    var el = document.getElementById('weave-error');
+    if (!el) return;
+    el.textContent = '服务端拒绝：' + text;
+    el.classList.remove('hidden');
+    if (weaveToastTimer) clearTimeout(weaveToastTimer);
+    weaveToastTimer = setTimeout(function () {
+      el.classList.add('hidden');
+    }, 5000);
+  }
+
+  /* ---------------- 逐行领织面板 ---------------- */
+
+  function colorName(id) {
+    for (var i = 0; i < JacquardPattern.PALETTE.length; i++) {
+      if (JacquardPattern.PALETTE[i].id === id) return JacquardPattern.PALETTE[i].name;
+    }
+    return id;
+  }
+
+  function makeBtn(text, cls, handler, disabled) {
+    var b = document.createElement('button');
+    b.className = cls || 'wv-btn';
+    b.textContent = text;
+    b.disabled = !!disabled;
+    b.addEventListener('click', handler);
+    return b;
+  }
+
+  // 一行 24 个色格的色条（行单颜色 / 实物登记颜色共用）
+  function colorStrip(colors) {
+    var wrap = document.createElement('div');
+    wrap.className = 'wv-strip';
+    colors.forEach(function (id, i) {
+      var cell = document.createElement('span');
+      cell.className = 'wv-cell';
+      cell.style.background = JacquardPattern.HEX_BY_ID[id];
+      cell.title = '第 ' + (i + 1) + ' 格 · ' + colorName(id);
+      wrap.appendChild(cell);
+    });
+    return wrap;
+  }
+
+  function renderWeavePanel() {
+    weavePanelEl.innerHTML = '';
+    if (!session) {
+      weavePanelEl.textContent = '请先选择工位。';
+      return;
+    }
+    var view = session.weaveView;
+    var isA = session.author === 'A';
+    var offline = !session.connected;
+
+    var err = document.createElement('div');
+    err.id = 'weave-error';
+    err.className = 'wv-error hidden';
+    weavePanelEl.appendChild(err);
+
+    if (!view) {
+      weavePanelEl.appendChild(document.createTextNode('等待服务端织样状态…'));
+      return;
+    }
+
+    // 进度
+    var prog = document.createElement('div');
+    prog.className = 'wv-progress';
+    prog.innerHTML = '布上实物 <b>' + view.physicalRows + '</b> / ' + view.totalRows +
+      ' 行 · 下一张行单：<b>第 ' + (view.nextRow + 1) + ' 行</b>' +
+      (isA ? '' : '（工位 B 只读，领织由 A 操作）');
+    weavePanelEl.appendChild(prog);
+
+    // 核对提示：不符 → 标最早不同行 + 拆几行；相符 → 清除提示
+    if (view.physicalRows > 0 && view.earliestDiff === null) {
+      var ok = document.createElement('div');
+      ok.className = 'wv-banner ok';
+      ok.textContent = '已织 ' + view.physicalRows + ' 行与服务端当前图全部相符，可继续领下一行。';
+      weavePanelEl.appendChild(ok);
+    } else if (view.earliestDiff !== null) {
+      var d = view.earliestDiff;
+      var warn = document.createElement('div');
+      warn.className = 'wv-banner warn';
+      warn.innerHTML = '最早不同：<b>第 ' + (d + 1) + ' 行</b>（共 ' + view.earliestDiffs.length +
+        ' 格不符）。从布尾拆掉 <b>' + view.unravelRows + '</b> 行，即可把这一行一起拆下；' +
+        '拆线相符前停发新单。';
+      weavePanelEl.appendChild(warn);
+    }
+
+    // 在手行单
+    if (view.activeTicket) {
+      var t = view.activeTicket;
+      var card = document.createElement('div');
+      card.className = 'wv-ticket' + (t.stale ? ' stale' : '');
+      var head = document.createElement('div');
+      head.className = 'wv-ticket-head';
+      head.innerHTML = '行单 <small>' + t.id.slice(0, 8) + '</small> · <b>第 ' + (t.row + 1) +
+        ' 行</b> · 状态：' + (t.status === 'held' ? '在手·未开织' : '已开织');
+      card.appendChild(head);
+
+      var label = document.createElement('div');
+      label.className = 'wv-label';
+      label.textContent = '领取时服务端确认的色格（' + (t.stale ? '该行此后被改过，实物仍按此单登记' : '与当前图一致') + '）：';
+      card.appendChild(label);
+      card.appendChild(colorStrip(t.patternColors));
+      card.appendChild(document.createElement('br'));
+
+      if (isA) {
+        var btns = document.createElement('div');
+        btns.className = 'wv-actions';
+        if (t.status === 'held') {
+          btns.appendChild(makeBtn('开织', 'wv-btn', function () {
+            session.startTicket(t.id);
+          }, offline));
+          btns.appendChild(makeBtn('退单（未开织可退）', 'wv-btn ghost', function () {
+            if (window.confirm('确认退回第 ' + (t.row + 1) + ' 行的行单？')) session.returnTicket(t.id);
+          }, offline));
+        }
+        btns.appendChild(makeBtn('报织成', 'wv-btn primary', function () {
+          openReportDialog(t);
+        }, offline));
+        card.appendChild(btns);
+      } else {
+        var ro = document.createElement('p');
+        ro.className = 'hint';
+        ro.textContent = '工位 B 只读：A 可开织/报织成/退单。';
+        card.appendChild(ro);
+      }
+      weavePanelEl.appendChild(card);
+    } else {
+      // 无在手行单：A 可领新单（有差异时服务端会拒绝）
+      var claimWrap = document.createElement('div');
+      claimWrap.className = 'wv-actions';
+      if (isA) {
+        var claimBtn = makeBtn('领第 ' + (view.nextRow + 1) + ' 行行单', 'wv-btn primary', function () {
+          session.claimTicket();
+        }, offline || !view.canClaim);
+        claimWrap.appendChild(claimBtn);
+        if (!view.canClaim && view.blockedReason) {
+          var why = document.createElement('p');
+          why.className = 'wv-blocked';
+          why.textContent = view.blockedReason;
+          claimWrap.appendChild(why);
+        }
+      } else {
+        var whyB = document.createElement('p');
+        whyB.className = 'hint';
+        whyB.textContent = '无在手行单。' + (view.blockedReason || 'A 工位可领下一张。');
+        claimWrap.appendChild(whyB);
+      }
+      weavePanelEl.appendChild(claimWrap);
+
+      // 拆线登记：仅无在手行单时可用
+      if (view.canUnravel) {
+        var rv = document.createElement('div');
+        rv.className = 'wv-unravel';
+        var rvText = document.createElement('div');
+        rvText.className = 'wv-label';
+        if (view.earliestDiff !== null) {
+          rvText.innerHTML = '拆线登记：从布尾拆 ' + view.unravelRows +
+            ' 行（拆到第 ' + (view.earliestDiff + 1) + ' 行，含该行），或自行登记剩余行数。';
+        } else {
+          rvText.textContent = '拆线登记：登记拆完后实际剩下的行数，保留这些行的实物记录。';
+        }
+        rv.appendChild(rvText);
+        var row = document.createElement('div');
+        row.className = 'wv-actions';
+        var input = document.createElement('input');
+        input.type = 'number';
+        input.min = '0';
+        input.max = String(view.physicalRows);
+        input.value = String(view.earliestDiff !== null ? view.earliestDiff : 0);
+        input.className = 'wv-input';
+        row.appendChild(input);
+        row.appendChild(makeBtn('登记拆线', 'wv-btn', function () {
+          var n = parseInt(input.value, 10);
+          if (!Number.isInteger(n)) { showWeaveError('剩余行数必须是整数'); return; }
+          session.unravel(n);
+        }, offline || !isA));
+        rv.appendChild(row);
+        weavePanelEl.appendChild(rv);
+      }
+    }
+
+    renderWeaveHistory(view);
+  }
+
+  // 报织成弹窗：默认按行单颜色逐格预填，织样师按实物逐格核对修改
+  function openReportDialog(ticket) {
+    var mask = document.createElement('div');
+    mask.className = 'wv-modal-mask';
+    var dlg = document.createElement('div');
+    dlg.className = 'wv-modal';
+    dlg.innerHTML = '<h4>报织成 · 第 ' + (ticket.row + 1) + ' 行</h4>' +
+      '<p class="hint">按行单颜色登记实物（默认与单一致）；点色块可改登记色号。</p>';
+    var grid = document.createElement('div');
+    grid.className = 'wv-report-grid';
+    var chosen = ticket.patternColors.slice();
+    chosen.forEach(function (id, i) {
+      var cell = document.createElement('button');
+      cell.className = 'wv-report-cell';
+      cell.style.background = JacquardPattern.HEX_BY_ID[id];
+      cell.title = '第 ' + (i + 1) + ' 格 · ' + colorName(id);
+      cell.dataset.idx = String(i);
+      cell.addEventListener('click', function () {
+        var cur = chosen[i];
+        var order = JacquardPattern.PALETTE.map(function (p) { return p.id; });
+        chosen[i] = order[(order.indexOf(cur) + 1) % order.length];
+        cell.style.background = JacquardPattern.HEX_BY_ID[chosen[i]];
+        cell.title = '第 ' + (i + 1) + ' 格 · ' + colorName(chosen[i]);
+      });
+      grid.appendChild(cell);
+    });
+    dlg.appendChild(grid);
+
+    var actions = document.createElement('div');
+    actions.className = 'wv-actions';
+    actions.appendChild(makeBtn('取消', 'wv-btn ghost', function () {
+      mask.remove();
+    }));
+    actions.appendChild(makeBtn('确认报织成', 'wv-btn primary', function () {
+      session.reportTicket(ticket.id, chosen.slice());
+      mask.remove();
+    }));
+    dlg.appendChild(actions);
+    mask.appendChild(dlg);
+    document.body.appendChild(mask);
+  }
+
+  function renderWeaveHistory(view) {
+    if (!view.history.length) return;
+    var box = document.createElement('div');
+    box.className = 'wv-history';
+    box.innerHTML = '<div class="wv-label">行单流水（最新在下）</div>';
+    var ul = document.createElement('ul');
+    view.history.slice().reverse().forEach(function (h) {
+      var li = document.createElement('li');
+      var statusText = h.status === 'held' ? '在手'
+        : h.status === 'weaving' ? '已开织'
+        : h.status === 'woven' ? (h.detached ? '已拆' : '已织成')
+        : '已退单';
+      li.textContent = '第 ' + (h.row + 1) + ' 行 · ' + statusText + ' · ' + h.id.slice(0, 8);
+      li.className = 'st-' + h.status + (h.detached ? ' detached' : '');
+      ul.appendChild(li);
+    });
+    box.appendChild(ul);
+    weavePanelEl.appendChild(box);
+  }
+
   function renderAll() {
     draw();
     renderHistory();
     renderStatus();
+    renderWeavePanel();
     updateCellInfo();
   }
 

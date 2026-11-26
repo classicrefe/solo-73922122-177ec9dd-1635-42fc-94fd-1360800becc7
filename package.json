@@ -13,5 +13,8 @@
   },
   "dependencies": {
     "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "jsdom": "^25.0.1"
   }
 }
